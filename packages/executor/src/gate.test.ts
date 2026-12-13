@@ -18,6 +18,19 @@ function refused(result: GateResult): GateRejected {
   return result as GateRejected;
 }
 
+/** Test values only; production values come from the release budgets. */
+function makeGate(
+  options: Partial<Parameters<typeof createResourceGate>[0]> = {},
+): ResourceGate {
+  return createResourceGate({
+    leaseMs: 1_000,
+    queueLimit: 4,
+    maxWaitMs: 1_000,
+    recoveryMs: 1_000,
+    ...options,
+  });
+}
+
 /**
  * Controllable fake worker: scripted claim/submit/finish sequences stand in
  * for an asynchronous device driver, so tests drive start, stop, and
@@ -80,7 +93,7 @@ function operation() {
 
 describe("resource gate", () => {
   it("gives one device a single owner and rejects a stale generation", () => {
-    const gate = createResourceGate({ leaseMs: 100 });
+    const gate = makeGate({ leaseMs: 100 });
     const a = driver(gate, "host-led", "worker-a");
     const b = driver(gate, "host-led", "worker-b");
     expect(accepted(a.claim(0)).generation).toBe(1);
@@ -91,7 +104,7 @@ describe("resource gate", () => {
   });
 
   it("ties completion to a ticket, so a duplicate finish cannot free the next command", () => {
-    const gate = createResourceGate({ leaseMs: 1_000 });
+    const gate = makeGate({ leaseMs: 1_000 });
     const a = driver(gate, "host-led", "worker-a");
     a.claim(0);
     const first = accepted(a.submit("actuate", 10));
@@ -111,7 +124,7 @@ describe("resource gate", () => {
   });
 
   it("keeps the device occupied after stop until the operation actually ends", () => {
-    const gate = createResourceGate({ leaseMs: 1_000 });
+    const gate = makeGate({ leaseMs: 1_000 });
     const a = driver(gate, "host-led", "worker-a");
     a.claim(0);
     const running = accepted(a.submit("actuate", 10));
@@ -133,7 +146,7 @@ describe("resource gate", () => {
   });
 
   it("renews a live owner without resetting its running work", () => {
-    const gate = createResourceGate({ leaseMs: 100 });
+    const gate = makeGate({ leaseMs: 100 });
     const a = driver(gate, "host-led", "worker-a");
     const b = driver(gate, "host-led", "worker-b");
     a.claim(0);
@@ -147,7 +160,7 @@ describe("resource gate", () => {
   });
 
   it("renews explicitly, including after expiry, and rejects stale owners", () => {
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 100,
       recoveryMs: 500,
       fence: () => true,
@@ -169,7 +182,7 @@ describe("resource gate", () => {
   });
 
   it("refuses takeover of a running operation but keeps stop available after expiry", () => {
-    const gate = createResourceGate({ leaseMs: 100 });
+    const gate = makeGate({ leaseMs: 100 });
     const a = driver(gate, "host-led", "worker-a");
     const b = driver(gate, "host-led", "worker-b");
     a.claim(0);
@@ -182,7 +195,7 @@ describe("resource gate", () => {
   });
 
   it("refuses occupied recovery without fencing evidence", () => {
-    const gate = createResourceGate({ leaseMs: 100, recoveryMs: 500 });
+    const gate = makeGate({ leaseMs: 100, recoveryMs: 500 });
     const a = driver(gate, "host-led", "worker-a");
     const b = driver(gate, "host-led", "worker-b");
     const op = operation();
@@ -206,7 +219,7 @@ describe("resource gate", () => {
   it("recovers an occupied device only on confirmed fencing", () => {
     let fenced = false;
     const fenceCalls: Array<{ device: string; nextGeneration: number }> = [];
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 100,
       recoveryMs: 500,
       fence: (device, nextGeneration) => {
@@ -252,7 +265,7 @@ describe("resource gate", () => {
   });
 
   it("fails occupied recovery closed when the fence throws", () => {
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 100,
       recoveryMs: 500,
       fence: () => {
@@ -270,7 +283,7 @@ describe("resource gate", () => {
   });
 
   it("recovers an idle device on the bounded path without a fence", () => {
-    const gate = createResourceGate({ leaseMs: 100, recoveryMs: 500 });
+    const gate = makeGate({ leaseMs: 100, recoveryMs: 500 });
     const a = driver(gate, "host-led", "worker-a");
     const b = driver(gate, "host-led", "worker-b");
     a.claim(0);
@@ -286,9 +299,26 @@ describe("resource gate", () => {
     expect(refused(a.submit("actuate", 640)).detail).toBe("stale owner");
   });
 
+  it("keeps a new owner's work if fencing triggers a claim", () => {
+    const gate = makeGate({
+      fence: () => {
+        c.claim(2_000);
+        c.submit("actuate", 2_000);
+        return true;
+      },
+    });
+    const a = driver(gate, "led", "a");
+    const b = driver(gate, "led", "b");
+    const c = driver(gate, "led", "c");
+    accepted(a.claim(0));
+    const recovery = refused(b.recover(2_000));
+    expect(recovery.detail).toBe("device changed during fencing");
+    expect(accepted(c.submit("read", 2_001)).detail).toBe("queued");
+  });
+
   it("reports abandoned work separately whether or not it dispatched", () => {
     for (const dispatched of [false, true]) {
-      const gate = createResourceGate({
+      const gate = makeGate({
         leaseMs: 100,
         recoveryMs: 500,
         fence: () => true,
@@ -311,7 +341,7 @@ describe("resource gate", () => {
   });
 
   it("rejects a restarted worker until fenced recovery retires its generation", () => {
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 100,
       recoveryMs: 500,
       fence: () => true,
@@ -340,7 +370,7 @@ describe("resource gate", () => {
 
   it("reports a throwing policy check without losing queued work", () => {
     let throwing = false;
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 1_000,
       policy: (_device, kind) => {
         if (throwing && kind === "actuate") {
@@ -374,7 +404,7 @@ describe("resource gate", () => {
 
   it("refuses admission when the policy check throws, without losing state", () => {
     let throwing = true;
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 1_000,
       policy: () => {
         if (throwing) throw new Error("policy unreachable");
@@ -392,7 +422,7 @@ describe("resource gate", () => {
 
   it("skips a refused queued entry and drains the rest exactly once", () => {
     let actuations = 0;
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 1_000,
       policy: (_device, kind) =>
         kind === "actuate" && actuations > 0
@@ -417,7 +447,7 @@ describe("resource gate", () => {
   });
 
   it("expires queued work by its own deadline while the lease stays alive", () => {
-    const gate = createResourceGate({ leaseMs: 1_000 });
+    const gate = makeGate({ leaseMs: 1_000 });
     const a = driver(gate, "host-led", "worker-a");
     a.claim(0);
     const running = accepted(a.submit("actuate", 10));
@@ -433,7 +463,7 @@ describe("resource gate", () => {
   });
 
   it("reclaims a queue of expired waits instead of refusing capacity", () => {
-    const gate = createResourceGate({ leaseMs: 10_000, queueLimit: 2 });
+    const gate = makeGate({ leaseMs: 10_000, queueLimit: 2 });
     const a = driver(gate, "host-led", "worker-a");
     a.claim(0);
     const running = accepted(a.submit("actuate", 10));
@@ -453,7 +483,7 @@ describe("resource gate", () => {
   });
 
   it("does not renew the lease on a rejected full-queue submit", () => {
-    const gate = createResourceGate({ leaseMs: 1_000, queueLimit: 1 });
+    const gate = makeGate({ leaseMs: 1_000, queueLimit: 1 });
     const a = driver(gate, "host-led", "worker-a");
     a.claim(0);
     const running = accepted(a.submit("actuate", 10));
@@ -468,7 +498,7 @@ describe("resource gate", () => {
 
   it("checks policy at dispatch, not just at admission", () => {
     let allowed = true;
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 1_000,
       policy: () =>
         allowed ? { allowed: true } : { allowed: false, reason: "frozen" },
@@ -489,7 +519,7 @@ describe("resource gate", () => {
 
   it("leaves dispatch grants to the authoritative check while the ticket is held", () => {
     let hookCalls = 0;
-    const gate = createResourceGate({
+    const gate = makeGate({
       leaseMs: 1_000,
       queueLimit: 1,
       policy: () => {
@@ -536,7 +566,7 @@ describe("resource gate", () => {
   });
 
   it("validates time, deadlines, kinds, devices, and options", () => {
-    const gate = createResourceGate({ leaseMs: 100 });
+    const gate = makeGate({ leaseMs: 100 });
     const a = driver(gate, "host-led", "worker-a");
     expect(refused(gate.claim("host-led", "worker-a", Number.NaN)).detail).toBe(
       "invalid time",
@@ -557,10 +587,8 @@ describe("resource gate", () => {
     );
     expect(refused(a.finish(1, Number.NaN)).detail).toBe("invalid time");
     expect(refused(a.recover(50)).detail).toBe("owner may still be active");
-    expect(() => createResourceGate({ leaseMs: Number.NaN })).toThrow(
-      RangeError,
-    );
-    expect(() => createResourceGate({ queueLimit: -1 })).toThrow(RangeError);
-    expect(() => createResourceGate({ maxWaitMs: 0 })).toThrow(RangeError);
+    expect(() => makeGate({ leaseMs: Number.NaN })).toThrow(RangeError);
+    expect(() => makeGate({ queueLimit: -1 })).toThrow(RangeError);
+    expect(() => makeGate({ maxWaitMs: 0 })).toThrow(RangeError);
   });
 });

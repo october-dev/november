@@ -6,6 +6,10 @@
  * leases, and callers that jump forward can force takeovers. Non-finite
  * timestamps are rejected without changing state.
  *
+ * The gate has no built-in numbers. The caller passes the lease, queue
+ * limit, wait budget and recovery window, each taken from the release
+ * budgets (docs/release-gates.md) or another recorded decision.
+ *
  * Ownership: claim() sets the owner. The same owner claiming again while
  * its lease is live renews it; a different owner is rejected until the
  * lease lapses. An owner ID names one worker incarnation: a restarted
@@ -156,43 +160,40 @@ function rejected(detail: string): GateRejected {
   return { accepted: false, detail };
 }
 
-export function createResourceGate(
-  options: {
-    readonly leaseMs?: number;
-    readonly queueLimit?: number;
-    /** Default wait budget for a request, measured from admission. */
-    readonly maxWaitMs?: number;
-    /** Extra inactivity past lease expiry before recover() may take over. */
-    readonly recoveryMs?: number;
-    /**
-     * Pure eligibility predicate. Must be repeatable and side-effect
-     * free: it runs at admission and again at each dispatch
-     * consideration, including for requests that never run. Never
-     * consume a grant here; the executor performs authoritative checks
-     * and accounting before the physical effect while holding the
-     * ticket. A throw fails closed (refusal at admission, drop with a
-     * report at dispatch).
-     */
-    readonly policy?: (
-      deviceId: string,
-      kind: Exclude<GateKind, "stop">,
-      nowMs: number,
-    ) => PolicyDecision;
-    /**
-     * Confirms the previous worker stopped before recover() takes over
-     * an occupied device. Receives the device and the generation the
-     * recovery would install, so device-side fencing can target it.
-     * Occupied recovery without a configured fence is refused; a
-     * refusal or a throw fails closed. Idle takeover consults it only
-     * when one is configured.
-     */
-    readonly fence?: (deviceId: string, nextGeneration: number) => boolean;
-  } = {},
-): ResourceGate {
-  const leaseMs = options.leaseMs ?? 1_000;
-  const queueLimit = options.queueLimit ?? 4;
-  const maxWaitMs = options.maxWaitMs ?? 1_000;
-  const recoveryMs = options.recoveryMs ?? leaseMs;
+export function createResourceGate(options: {
+  /** How long an owner stays live without contact. */
+  readonly leaseMs: number;
+  /** Waiting requests allowed per device. */
+  readonly queueLimit: number;
+  /** Wait budget, from admission, for a request without its own deadline. */
+  readonly maxWaitMs: number;
+  /** Extra inactivity past lease expiry before recover() may take over. */
+  readonly recoveryMs: number;
+  /**
+   * Pure eligibility predicate. Must be repeatable and side-effect
+   * free: it runs at admission and again at each dispatch
+   * consideration, including for requests that never run. Never
+   * consume a grant here; the executor performs authoritative checks
+   * and accounting before the physical effect while holding the
+   * ticket. A throw fails closed (refusal at admission, drop with a
+   * report at dispatch).
+   */
+  readonly policy?: (
+    deviceId: string,
+    kind: Exclude<GateKind, "stop">,
+    nowMs: number,
+  ) => PolicyDecision;
+  /**
+   * Confirms the previous worker stopped before recover() takes over
+   * an occupied device. Receives the device and the generation the
+   * recovery would install, so device-side fencing can target it.
+   * Occupied recovery without a configured fence is refused; a
+   * refusal or a throw fails closed. Idle takeover consults it only
+   * when one is configured.
+   */
+  readonly fence?: (deviceId: string, nextGeneration: number) => boolean;
+}): ResourceGate {
+  const { leaseMs, queueLimit, maxWaitMs, recoveryMs } = options;
   for (const [name, value, integer] of [
     ["leaseMs", leaseMs, false],
     ["queueLimit", queueLimit, true],
@@ -345,6 +346,7 @@ export function createResourceGate(
         return rejected("fencing required");
       }
       if (fence) {
+        const { expiresAtMs, running } = lease;
         let confirmed: boolean;
         try {
           confirmed = fence(deviceId, lease.generation + 1);
@@ -353,6 +355,14 @@ export function createResourceGate(
         }
         if (!confirmed) {
           return rejected("fencing refused");
+        }
+        // The fence may have synchronously notified another gate caller.
+        if (
+          leases.get(deviceId) !== lease ||
+          lease.expiresAtMs !== expiresAtMs ||
+          lease.running !== running
+        ) {
+          return rejected("device changed during fencing");
         }
       }
       const abandoned = lease.running;
